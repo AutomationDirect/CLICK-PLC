@@ -33,6 +33,28 @@ module.exports = function (RED) {
   const listenerNodes = {};
   let db;
 
+  // Topics deeper than this are rejected. It matches qlobber's default
+  // max_words (100): a deeper topic makes qlobber throw "too many words" as an
+  // uncaught exception, which crashes the whole Node-RED process
+  // (GHSA-xxqp-5qx8-gj5q / CVE-2026-63341). Upstream fixed this in aedes 1.1.1,
+  // but that release requires Node >= 20 and the C2-NRED runs Node 14, so the
+  // same guard is applied here through aedes' authorize hooks instead.
+  const MAX_TOPIC_LEVELS = 100;
+
+  function topicTooDeep (topic) {
+    if (typeof topic !== 'string') {
+      return false;
+    }
+    // count levels without split() so a 30,000-level topic costs nothing
+    let levels = 1;
+    for (let i = 0; i < topic.length; i++) {
+      if (topic.charCodeAt(i) === 47 && ++levels > MAX_TOPIC_LEVELS) { // '/'
+        return true;
+      }
+    }
+    return false;
+  }
+
   function handleServerUpgrade (request, socket, head) {
     const pathname = new URL(request.url, 'http://example.org').pathname;
     if (Object.prototype.hasOwnProperty.call(listenerNodes, pathname)) {
@@ -105,6 +127,34 @@ module.exports = function (RED) {
       serverOptions.cert = this.cert;
       serverOptions.key = this.key;
     }
+
+    // Topic-depth guard (see MAX_TOPIC_LEVELS). In aedes 0.49 every path that
+    // reaches qlobber goes through these hooks first: client PUBLISH and both
+    // Will paths (live disconnect and dead-broker sweep) call authorizePublish,
+    // and SUBSCRIBE calls authorizeSubscribe. preConnect also refuses a deep
+    // Will at connect so it is never stored.
+    aedesSettings.preConnect = function (client, packet, callback) {
+      if (packet.will && topicTooDeep(packet.will.topic)) {
+        return callback(new Error('will topic has too many levels'), false);
+      }
+      callback(null, true);
+    };
+    aedesSettings.authorizePublish = function (client, packet, callback) {
+      // keep aedes' default protection of the reserved $SYS tree
+      if (packet.topic.startsWith('$SYS/')) {
+        return callback(new Error('$SYS/ topic is reserved'));
+      }
+      if (topicTooDeep(packet.topic)) {
+        return callback(new Error('topic has too many levels'));
+      }
+      callback(null);
+    };
+    aedesSettings.authorizeSubscribe = function (client, sub, callback) {
+      if (topicTooDeep(sub.topic)) {
+        return callback(null, null); // deny just this subscription (SUBACK 0x80)
+      }
+      callback(null, sub);
+    };
 
     const broker = aedes.createBroker(aedesSettings);
 
